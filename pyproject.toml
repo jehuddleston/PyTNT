@@ -1,0 +1,28 @@
+[build-system]
+requires = ["uv_build >= 0.12.5, <0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = "src"
+module-name = "pytnt"
+
+[project]
+name = "PyTNT"
+version = "1.0.0"
+
+requires-python = ">= 3.12"
+
+
+authors = [
+  {name = "Jarrett Huddleston", email="pytnt@jehuddleston.com"},
+]
+maintainers = [
+  {name = "Jarrett Huddleston", email="pytnt@jehuddleston.com"}
+]
+
+readme = {file="README.md",content-type = "text/markdown"}
+
+keywords = ["MPLS","networks","topology","measurement"]
+
+[project.scripts]
+pytnt = "pytnt:main"
