@@ -34,6 +34,9 @@ from scamper import (
 )
 
 tunnels: dict[tuple[ScamperAddr | None, ScamperAddr | None], Tunnel] = {}
+# Explicit and implicit tunnels. Their LSRs are visible in the original trace, so
+# nothing is revealed and they are kept apart from the revealed tunnels above.
+visible_tunnels: dict[tuple[ScamperAddr, ScamperAddr], Tunnel] = {}
 
 
 class IngressStatus(Enum):
@@ -1161,6 +1164,52 @@ class TntTrace:
         lines.append("\n")
         return "".join(lines)
 
+    # record the explicit and implicit tunnels visible in this trace
+    def collect_visible_tunnels(self) -> None:
+        run: list[TntHop] = []
+        run_start = 0
+
+        def flush(end: int) -> None:
+            if not run:
+                return
+            ingress = self.hop(run_start - 1)
+            egress = self.hop(end)
+            if (
+                ingress is None
+                or egress is None
+                or ingress.src is None
+                or egress.src is None
+                or not ingress.is_ingr()
+                or not egress.is_egr()
+            ):
+                return
+            key = (ingress.src, egress.src)
+            if key in tunnels or key in visible_tunnels:
+                return
+            tun = Tunnel(ingress.src, egress.src)
+            tun.lsp = list(run)
+            tun.tunnel_type = (
+                TUNNELTYPE_EXP if any(h.is_exp() for h in run) else TUNNELTYPE_IMP
+            )
+            visible_tunnels[key] = tun
+
+        for i in range(self.hop_count):
+            hop = self.hop(i)
+            if (
+                hop is not None
+                and hop.is_intern()
+                and (hop.is_exp() or hop.is_imp())
+                and not hop.is_opa()
+                and not hop.is_inv()
+            ):
+                if not run:
+                    run_start = i
+                run.append(hop)
+            else:
+                flush(i)
+                run = []
+        flush(self.hop_count)
+
     # get list of unique addresses observed in the traceroute
     def addrs(self) -> set[ScamperAddr]:
         addrs: set[ScamperAddr] = set()
@@ -1951,6 +2000,7 @@ def _handle_result(
                     trace.process_trace(o, pings, queue)
                     if trace.waiting == 0:
                         trace.check_uturn()
+                        trace.collect_visible_tunnels()
                         if annotated:
                             with bz2.open(
                                 outdir / "annotated_traces.txt.bz2", "ab"
@@ -2089,44 +2139,51 @@ def main() -> int:
         return -1
 
     if inf is not None:
+        # Replay a previous run: load the seed traces (if any) exactly as the
+        # live path does, then feed the recorded measurements through the live
+        # handler. Probe requests are discarded, as the results are already in
+        # the file.
         probed: set[ScamperAddr] = set()
-        tracemap: dict[int, TntTrace] = {}
+        replay_traces: dict[int, TntTrace] = {}
+        replay_queue: deque[Test] = deque()
+        seed_files: list[str] = []
+        if args.seed:
+            with open(args.seed, "r") as f:
+                seed_files = [line.strip() for line in f if line.strip() != ""]
+        seed_count = 0
+        for o in seed_traces(seed_files):
+            t = TntTrace(o, userid=seed_count)
+            replay_traces[seed_count] = t
+            seed_count += 1
+            process_hops_pings(
+                t, t.real_hops, pings, replay_queue, vp=t.vp, probed=probed
+            )
+            if t.can_identify():
+                t.identify(queue=replay_queue, tracetests=tracetests, pings=pings)
+            replay_queue.clear()
+        logger.debug(f"Loaded {seed_count} seed traces")
         for o in inf:
-            if isinstance(o, ScamperTrace):
-                if o.userid in tracemap:
-                    tracemap[o.userid].process_trace(o, pings, queue=deque())
-                else:
-                    tracemap[o.userid] = TntTrace(o)
-                    process_hops_pings(
-                        tracemap[o.userid],
-                        tracemap[o.userid].real_hops,
-                        pings,
-                        deque(),
-                        vp=tracemap[o.userid].vp,
-                        probed=probed,
-                    )
-
-            elif isinstance(o, ScamperPing):
-                pings.process(o)
-                if o.dst is not None:
-                    for hop, trace in pings.blocked(o.dst):
-                        # rttl = pings.get_rttl(o.dst)
-                        hop.process_ping(
-                            pings.get_rttl(o.dst), deque(), trace, tracetests, pings
-                        )
+            if isinstance(o, ScamperTrace | ScamperPing):
+                _handle_result(
+                    o,
+                    replay_traces,
+                    pings,
+                    replay_queue,
+                    None,
+                    {},
+                    probed,
+                    tracetests,
+                )
+                replay_queue.clear()
         inf.close()
-        logger.debug("Checking for uturn")
-        for trace in tracemap.values():
+        logger.debug("Checking leftover traces for uturn")
+        for trace in replay_traces.values():
             trace.check_uturn()
-
-        # outpath = Path(args.outdir) / "found_tunnels.txt.bz2"
-        # with bz2.open(outpath, "wt") as out:
-        # for trace in tracemap.values():
-        #     print(str(trace))
-        #
+            trace.collect_visible_tunnels()
         for tunnel in tunnels.values():
             print(tunnel)
-        # logger.info(f"Tunnels written to {outpath}")
+        for tunnel in visible_tunnels.values():
+            print(tunnel)
         return 0
 
     if len(args.pings) > 0:
@@ -2268,6 +2325,7 @@ def main() -> int:
         # if trace is None:
         #     continue
         trace.check_uturn()
+        trace.collect_visible_tunnels()
         # print(str(trace))
         # del traces[trace.userid]
     if args.annotated:
@@ -2276,6 +2334,8 @@ def main() -> int:
                 o.write(str(trace).encode("utf-8"))
 
     for tunnel in tunnels.values():
+        print(tunnel)
+    for tunnel in visible_tunnels.values():
         print(tunnel)
     logger.info("Done")
 

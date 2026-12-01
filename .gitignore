@@ -169,3 +169,7 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# scamper file types
+*.warts.gz
+*.warts

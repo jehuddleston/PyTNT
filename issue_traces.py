@@ -24,10 +24,20 @@ def main():
 
     with (ScamperFile(args.out, "w") as outfile,
           ScamperCtrl(outfile=outfile) as ctrl):
-          
+
+        nvps = 0
+
         if args.mux:
             ctrl.add_mux(args.mux)
-            ctrl.add_vps(ctrl.vps())
+            vps = ctrl.vps()
+            nvps = len(vps)
+            ctrl.add_vps(vps)
+
+        if nvps == 0:
+            print("Error: No VPs found")
+            return
+
+        print(f"Using {nvps} vantage points!")
 
         for ip in ips:
             ctrl.do_trace(ip, method='icmp-paris', squeries=5)
@@ -43,7 +53,6 @@ def main():
             print("Done!")
         else:
             print("Timed out!")
-    
 
 
 if __name__=='__main__':
