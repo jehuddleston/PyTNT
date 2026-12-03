@@ -37,6 +37,9 @@ tunnels: dict[tuple[ScamperAddr | None, ScamperAddr | None], Tunnel] = {}
 # Explicit and implicit tunnels. Their LSRs are visible in the original trace, so
 # nothing is revealed and they are kept apart from the revealed tunnels above.
 visible_tunnels: dict[tuple[ScamperAddr, ScamperAddr], Tunnel] = {}
+# Userids that have ever had a trace. A trace is deleted once it is complete, so
+# the live traces dict alone can't tell a finished trace from a new one.
+known_userids: set[int] = set()
 
 
 class IngressStatus(Enum):
@@ -451,10 +454,11 @@ class TntHop:
         tracetests: TraceTests,
         pings: PingTests,
     ) -> None:
-        if rttl == None:
-            return  # TODO test this
-        self._ping_rttl = rttl
-        self._er_ittl = ittl(rttl)
+        # A hop that never answers the ping still releases the trace it blocks;
+        # it just has no ping TTL, and every signature check handles None.
+        if rttl is not None:
+            self._ping_rttl = rttl
+            self._er_ittl = ittl(rttl)
         if trace:
             trace.waiting -= 1
             if trace.can_identify():
@@ -873,9 +877,9 @@ class TntHop:
             elif prev.is_opa():
                 prev.clear_type_lsr()
                 prev.set_type(TNTHOP_EGR)
-        elif prev2 is not None and prev2.icmp_q_ttl is not None:
-            if prev2.is_imp() and prev2.icmp_q_ttl > 1:
-                self.set_type(TNTHOP_EGR | TNTHOP_IMP_QT)
+        elif (prev2 is not None and prev2.is_imp()) and (prev2.icmp_q_ttl is not None and prev2.icmp_q_ttl > 1):
+            # if prev2.is_imp() and prev2.icmp_q_ttl > 1:
+            self.set_type(TNTHOP_EGR | TNTHOP_IMP_QT)
 
 
 class Tunnel:
@@ -1079,7 +1083,7 @@ class TraceTests:
             return []
         if trace.dst:
             self._traces[(trace.dst, vp)] = trace
-        userids = self._waiting.pop((trace.dst, vp))
+        userids = self._waiting.pop((trace.dst, vp), None)
         if not userids:
             userids = []
         return userids
@@ -1304,6 +1308,10 @@ class TntTrace:
             self._tests = []
         self._tests.append(tunnel_test)
 
+        # Every test is balanced by the decrement in process_trace, whether the
+        # trace is already available or still has to be probed.
+        self.waiting += 1
+
         t = tracetests.get_trace(next_addr, self.vp)
         if t:
             return t
@@ -1313,7 +1321,6 @@ class TntTrace:
             test.start_ttl = start_ttl
             test.userid = userid
             queue.append(test)
-        self.waiting += 1
 
     def can_identify(self) -> bool:
         return self._waiting == 0 and self._identify_called is False
@@ -1984,8 +1991,9 @@ def _handle_result(
         ntraces += 1
         vp = get_trace_vp(o)
 
-        if not traces.get(o.userid):
+        if o.userid not in known_userids:
             t = TntTrace(o)
+            known_userids.add(o.userid)
             traces[o.userid] = t
             process_hops_pings(t, t.real_hops, pings, queue, vp=t.vp, probed=probed)
             if t.can_identify():
@@ -2027,6 +2035,7 @@ def _handle_result(
 def main() -> int:
     pings = PingTests()
     tracetests = TraceTests()
+    known_userids.clear()
 
     parser = argparse.ArgumentParser()
     group1 = parser.add_mutually_exclusive_group(required=True)
@@ -2154,6 +2163,7 @@ def main() -> int:
         for o in seed_traces(seed_files):
             t = TntTrace(o, userid=seed_count)
             replay_traces[seed_count] = t
+            known_userids.add(seed_count)
             seed_count += 1
             process_hops_pings(
                 t, t.real_hops, pings, replay_queue, vp=t.vp, probed=probed
@@ -2258,6 +2268,7 @@ def main() -> int:
                 tracecount += 1
                 t = TntTrace(o, userid=userid)
                 traces[userid] = t
+                known_userids.add(userid)
                 process_hops_pings(t, t.real_hops, pings, queue, vp=t.vp, probed=probed)
                 if t.can_identify():
                     t.identify(queue, tracetests, pings)
