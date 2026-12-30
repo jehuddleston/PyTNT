@@ -25,8 +25,6 @@ from scamper import (
     ScamperAddr,
     ScamperCtrl,
     ScamperFile,
-    ScamperIcmpExt,
-    ScamperIcmpExts,
     ScamperInst,
     ScamperPing,
     ScamperTrace,
@@ -40,6 +38,8 @@ visible_tunnels: dict[tuple[ScamperAddr, ScamperAddr], Tunnel] = {}
 # Userids that have ever had a trace. A trace is deleted once it is complete, so
 # the live traces dict alone can't tell a finished trace from a new one.
 known_userids: set[int] = set()
+# Userid of the trace each entry of visible_tunnels was taken from.
+visible_owner: dict[tuple[ScamperAddr, ScamperAddr], int] = {}
 
 
 class IngressStatus(Enum):
@@ -273,53 +273,84 @@ class TunnelTest:
         self._ingress_status = value
 
 
+# Canonical ScamperAddr per address, so hops share rather than copy them.
+_addr_pool: dict[ScamperAddr, ScamperAddr] = {}
+# Likewise for MPLS label stacks, which repeat for every trace through a tunnel
+_label_pool: dict[tuple[tuple[int, int | None], ...], tuple[tuple[int, int | None], ...]] = {}
+
+
 class TntHop:
+    # The ScamperTraceHop is not retained: every field the analysis needs is
+    # copied out once at construction, so the underlying C objects (and the
+    # trace they reference) can be freed as soon as the TntTrace is built.
     __slots__ = (
         "_disc",
         "_er_ittl",
-        "_hop",
-        "_icmpext",
+        "_has_hop",
         "_iteration",
-        "_mplsext",
+        "_labels",
         "_ping_rttl",
         "_probe_ttl",
+        "_q_ttl",
         "_reply_ttl",
         "_rtt",
+        "_src",
         "_te_ittl",
-        "_te_rttl",
+        "_ttl_exp",
         "_types",
-        "_vp",
-        "er_ttl",
     )
 
     def __init__(self, hop: ScamperTraceHop | None, trace: TntTrace, vp: str) -> None:
-        self._hop = hop
-        self._vp = sys.intern(vp)
         self._types = 0
         self._disc = 0
         self._iteration = 0
         self._ping_rttl = None
-        self._rtt = None
-        self._icmpext = None
-        self._mplsext = None
-
-        # TODO te_rttl and reply_ttl are the same so only pick one?
-        self._reply_ttl = None
-        te_rttl = hop.reply_ttl if hop else None
-        self._te_ittl = ittl(te_rttl) if te_rttl is not None else None
-        self._te_rttl = te_rttl
         self._er_ittl = None
+        self._has_hop = hop is not None
+        if hop is None:
+            self._src = None
+            self._ttl_exp = None
+            self._q_ttl = None
+            self._probe_ttl = None
+            self._reply_ttl = None
+            self._te_ittl = None
+            self._rtt = None
+            self._labels = None
+            return
 
-        self._probe_ttl = None
+        src = hop.src
+        # The same routers recur across many traces: share one object each
+        self._src = _addr_pool.setdefault(src, src) if src else None
+        self._ttl_exp = hop.is_icmp_ttl_exp()
+        self._q_ttl = hop.icmp_q_ttl
+        self._probe_ttl = hop.probe_ttl
+        reply_ttl = hop.reply_ttl
+        self._reply_ttl = reply_ttl
+        self._te_ittl = ittl(reply_ttl) if reply_ttl is not None else None
+        rtt = hop.rtt
+        self._rtt = rtt.total_seconds() if rtt is not None else None
+
+        # MPLS label stack as ((label, mpls_ttl), ...), None if no MPLS ext
+        labels = None
+        exts = hop.icmp_exts
+        if exts is not None:
+            mpls = exts.mpls
+            if mpls is not None:
+                labels = tuple(
+                    (mpls.mpls_label(j), mpls.mpls_ttl(j))
+                    for j in range(mpls.mpls_count)
+                )
+                labels = _label_pool.setdefault(labels, labels)
+        self._labels = labels
 
     def __str__(self) -> str:
 
-        if not self._hop:
+        if not self._has_hop:
             return "*"
 
         lines: list[str] = []
 
-        rtt_seconds = self.rtt.total_seconds() if self.rtt is not None else 0
+        rtt_seconds = self._rtt if self._rtt is not None else 0
         src = self.src
         lines.append(f"{src:<15} {(rtt_seconds * 1000):.3f} ms")
         hop_reply_ttl = str(self.reply_ttl)
@@ -381,13 +412,11 @@ class TntHop:
 
             lines.append("]")
 
-        if self.mpls_count > 0 and isinstance(self.mplsext, ScamperIcmpExt):
-            mttl = self.mplsext.mpls_ttl(0)
-            mlabel = self.mplsext.mpls_label(0)
+        labels = self._labels
+        if labels:
+            mlabel, mttl = labels[0]
             lines.append(" Labels " + str(mlabel) + " mTTL=" + str(mttl))
-            for j in range(1, self.mpls_count):
-                mttl = self.mplsext.mpls_ttl(j)
-                mlabel = self.mplsext.mpls_label(j)
+            for mlabel, mttl in labels[1:]:
                 lines.append(" | " + str(mlabel) + " mTTL=" + str(mttl))
 
         return "".join(lines)
@@ -436,10 +465,8 @@ class TntHop:
             line.append(self.disc_str())
 
             # label
-            if self.mplsext:
-                label = ",".join(
-                    [f"{self.mplsext.mpls_label(i)}" for i in range(self.mpls_count)]
-                )
+            if self._labels:
+                label = ",".join([f"{lbl}" for lbl, _ in self._labels])
             else:
                 label = ""
             line.append(label)
@@ -477,81 +504,27 @@ class TntHop:
 
     @property
     def src(self) -> ScamperAddr | None:
-        if self._hop and self._hop.src:
-            return self._hop.src
-        return None
-
-    @property
-    def vp(self) -> str:
-        return self._vp
+        return self._src
 
     def is_ttl_exp(self) -> bool | None:
-        # XXX: self._hop can be None
-        if self._hop is None:
-            return None
-        return self._hop.is_icmp_ttl_exp()
+        return self._ttl_exp
 
     @property
     def icmp_q_ttl(self) -> int | None:
-        # XXX: self._hop can be None
-        if self._hop is None:
-            return None
-        return self._hop.icmp_q_ttl
-
-    @property
-    def icmpext(self) -> ScamperIcmpExts | None:
-        # XXX: self._hop can be None
-        if self._hop is None:
-            return None
-        if self._icmpext is None:
-            self._icmpext = self._hop.icmp_exts
-        return self._icmpext
+        return self._q_ttl
 
     @property
     def mpls_count(self) -> int:
-        if self.mplsext is None:
-            return 0
-        return self.mplsext.mpls_count
-
-    @property
-    def mplsext(self) -> ScamperIcmpExt | None:
-        if self.icmpext is None:
-            return None
-        elif self._mplsext is None:
-            self._mplsext = self.icmpext.mpls
-        return self._mplsext
-
-    # @property
-    # def mpls_ext(self):
-    #     return self._mpls_ext
+        labels = self._labels
+        return len(labels) if labels else 0
 
     @property
     def probe_ttl(self) -> int | None:
-        # XXX: self._hop can be None
-        if self._hop is None:
-            return None
-        if self._probe_ttl is None:
-            self._probe_ttl = self._hop.probe_ttl
         return self._probe_ttl
 
     @property
     def reply_ttl(self) -> int | None:
-        # XXX: self._hop can be None
-        if self._hop is None:
-            return None
-        if self._reply_ttl is None:
-            self._reply_ttl = self._hop.reply_ttl
         return self._reply_ttl
-
-    @property
-    def rtt(self) -> datetime.timedelta | None:
-        # if self._hop:
-        if self._rtt is None and self._hop:
-            self._rtt = self._hop.rtt
-        return self._rtt
-        # return None
-        #
-        #
 
     @property
     def ping_rttl(self) -> int | None:
@@ -560,6 +533,7 @@ class TntHop:
     @ping_rttl.setter
     def ping_rttl(self, value: int | None):
         self._ping_rttl = value
+        self._er_ittl = ittl(value) if value is not None else None
 
     @property
     def er_ittl(self) -> int | None:
@@ -625,57 +599,37 @@ class TntHop:
     #     return nb_hops_return_te - nb_hops_return_er
 
     def is_juniper_imp(self) -> bool:
-        er_rttl = self._ping_rttl
-        if er_rttl is None:
+        if self._ping_rttl is None or self._te_ittl is None:
             return False
-        er_ittl = ittl(er_rttl)
-        te_rttl = self.reply_ttl
-        if te_rttl is None:
-            return False
-        te_ittl = ittl(te_rttl)
-        return te_ittl == 255 and er_ittl == 64
+        return self._te_ittl == 255 and self._er_ittl == 64
 
     def rtla(self) -> int:
         # The ping reply TTL must be available
         er_rttl = self._ping_rttl
-        if er_rttl is None:
+        te_rttl = self._reply_ttl
+        if er_rttl is None or te_rttl is None:
             return 0
-        er_ittl = ittl(er_rttl)
-        te_rttl = self.reply_ttl
-        if te_rttl is None:
-            return 0
-        te_ittl = ittl(te_rttl)
+        te_ittl = self._te_ittl
+        er_ittl = self._er_ittl
         # Router must be <255,X> with X <= 128 @@@
         if te_ittl != 255 or er_ittl == 255:
             return 0
-        nb_hops_return_te = te_ittl - te_rttl + 1
-        nb_hops_return_er = er_ittl - er_rttl + 1
-        return nb_hops_return_te - nb_hops_return_er
+        return (te_ittl - te_rttl) - (er_ittl - er_rttl)
 
     def frpla(self) -> int:
-        te_rttl = self.reply_ttl
-        if te_rttl is None:
+        te_rttl = self._reply_ttl
+        nb_hops_forward = self._probe_ttl
+        if te_rttl is None or nb_hops_forward is None:
             return 0
-        te_ittl = ittl(te_rttl)
-        nb_hops_forward = self.probe_ttl
-        if nb_hops_forward is None:
-            return 0
-        nb_hops_return = te_ittl - te_rttl + 1
-        return nb_hops_return - nb_hops_forward
+        return (self._te_ittl - te_rttl + 1) - nb_hops_forward
 
     def uturn(self) -> int:
         # The ping reply TTL must be available
         er_rttl = self._ping_rttl
-        if er_rttl is None:
+        te_rttl = self._reply_ttl
+        if er_rttl is None or te_rttl is None:
             return 0
-        er_ittl = ittl(er_rttl)
-        te_rttl = self.reply_ttl
-        if te_rttl is None:
-            return 0
-        te_ittl = ittl(te_rttl)
-        nb_hops_return_te = te_ittl - te_rttl + 1
-        nb_hops_return_er = er_ittl - er_rttl + 1
-        return nb_hops_return_te - nb_hops_return_er
+        return (self._te_ittl - te_rttl) - (self._er_ittl - er_rttl)
 
     def clear_type_lsr(self) -> None:
         self._types &= (
@@ -798,8 +752,8 @@ class TntHop:
         # triggers 1/2: labels -> Explicit/opaque depending
         # on the MPLS TTL for the top label
         # mplsext = self.mpls_ext
-        if self.mplsext is not None:
-            mttl = self.mplsext.mpls_ttl(0)
+        if self._labels:
+            mttl = self._labels[0][1]
             if mttl is not None:
                 if mttl > 236 and mttl < 255:
                     self.set_type(TNTHOP_OPA)
@@ -1014,7 +968,9 @@ class PingTests:
 
     def __init__(self) -> None:
         self._pings: dict[ScamperAddr, PingTests._PingResult] = {}
-        self._blocked: dict[ScamperAddr, deque[tuple[TntHop, TntTrace]]] = {}
+        # addr -> flat [hop, trace, hop, trace, ...]: a list of pairs costs
+        # a tuple per hop and a deque costs ~600 bytes per address.
+        self._blocked: dict[ScamperAddr, list[TntHop | TntTrace]] = {}
 
     def process(self, ping: ScamperPing) -> None:
 
@@ -1055,15 +1011,22 @@ class PingTests:
         return self._pings[addr].rttl
 
     def block(self, addr: ScamperAddr, hop: TntHop, trace: TntTrace) -> None:
-        if addr not in self._blocked:
-            self._blocked[addr] = deque()
-        self._blocked[addr].append((hop, trace))
+        blocked = self._blocked.get(addr)
+        if blocked is None:
+            blocked = self._blocked[addr] = []
+        blocked.append(hop)
+        blocked.append(trace)
 
     def blocked(self, addr: ScamperAddr | None) -> Iterator[tuple[TntHop, TntTrace]]:
         if addr == None or addr not in self._blocked:
             return
-        while len(self._blocked[addr]) > 0:
-            yield self._blocked[addr].popleft()
+        blocked = self._blocked[addr]
+        i = 0
+        # entries added while yielding (by identify) are picked up too
+        while i < len(blocked):
+            yield blocked[i], blocked[i + 1]  # type: ignore[misc]
+            blocked[i] = blocked[i + 1] = None  # type: ignore[call-overload]
+            i += 2
         del self._blocked[addr]
 
     def __len__(self) -> int:
@@ -1170,14 +1133,15 @@ class TntTrace:
 
     # record the explicit and implicit tunnels visible in this trace
     def collect_visible_tunnels(self) -> None:
+        get = self._hops.get
         run: list[TntHop] = []
         run_start = 0
 
         def flush(end: int) -> None:
             if not run:
                 return
-            ingress = self.hop(run_start - 1)
-            egress = self.hop(end)
+            ingress = get(run_start - 1)
+            egress = get(end)
             if (
                 ingress is None
                 or egress is None
@@ -1188,7 +1152,11 @@ class TntTrace:
             ):
                 return
             key = (ingress.src, egress.src)
-            if key in tunnels or key in visible_tunnels:
+            # Keys that also turn out to be revealed tunnels are dropped when
+            # the results are printed, as `tunnels` may still be growing now.
+            # The trace with the lowest userid is the one recorded, so the
+            # result does not depend on the order traces complete in.
+            if key in visible_tunnels and visible_owner[key] <= self._userid:
                 return
             tun = Tunnel(ingress.src, egress.src)
             tun.lsp = list(run)
@@ -1196,9 +1164,10 @@ class TntTrace:
                 TUNNELTYPE_EXP if any(h.is_exp() for h in run) else TUNNELTYPE_IMP
             )
             visible_tunnels[key] = tun
+            visible_owner[key] = self._userid
 
         for i in range(self.hop_count):
-            hop = self.hop(i)
+            hop = get(i)
             if (
                 hop is not None
                 and hop.is_intern()
@@ -1328,10 +1297,11 @@ class TntTrace:
     # identify MPLS tunnels and LSRs, if explicit, implicit, or opaque
     def identify(self, queue: deque[Test], tracetests: TraceTests, pings: PingTests):
         self._identify_called = True
+        get = self._hops.get
         for i in range(self.firsthop - 1, self.hop_count):
-            hop = self.hop(i)
-            prev_hop = self.hop(i - 1)
-            prev2_hop = self.hop(i - 2)
+            hop = get(i)
+            prev_hop = get(i - 1)
+            prev2_hop = get(i - 2)
 
             # get hop if any response
             if hop is None:
@@ -1360,8 +1330,8 @@ class TntTrace:
         # special loop for invisible tunnels, mandatory due to
         # potential overlap with implicit tunnels
         for i in range(self.firsthop - 1, self.hop_count):
-            hop = self.hop(i)
-            prev_hop = self.hop(i - 1)
+            hop = get(i)
+            prev_hop = get(i - 1)
 
             # get hop if any public response, not involved in another tunnel
             if (
@@ -1377,11 +1347,11 @@ class TntTrace:
                 # first IP is already tagged for another tunnel
                 if prev_hop.is_egr() or prev_hop.is_intern():
                     continue
-                ingress_hop = self.hop(i - 2)
-                start_hop = self.hop(i - 3)
+                ingress_hop = get(i - 2)
+                start_hop = get(i - 3)
             else:
                 ingress_hop = prev_hop
-                start_hop = self.hop(i - 2)
+                start_hop = get(i - 2)
 
             # ingress cannot be inside an implicit or explicit tunnel
             if ingress_hop is not None and not hop.is_opa() and ingress_hop.is_intern():
@@ -1456,7 +1426,7 @@ class TntTrace:
                 continue
 
             # test if potential egress is not a duplicate IP
-            n_hop = self.hop(i + 1)
+            n_hop = get(i + 1)
             if n_hop is not None and n_hop.is_ttl_exp() and n_hop.src == hop.src:
                 continue
 
@@ -1607,12 +1577,13 @@ class TntTrace:
         if self.hop_count - self.firsthop < 2:
             return
         UTURN_THRESHOLD = 3
+        get = self._hops.get
         usum = 0
         next_egress_status = False
         pending_hops: deque[TntHop] = deque()
         # for i in range(self.firsthop - 1, self.hop_count):
         for i, hop in enumerate(self.hops):
-            # hop = self.hop(i)
+            # hop = get(i)
             if hop is None:
                 if usum == 0:
                     continue
@@ -1640,7 +1611,7 @@ class TntTrace:
                 if hop is not None and not (hop.is_intern() or hop.is_rev()):
                     # check for duplicate IP
 
-                    tmp_hop = self.hop(i - 1)
+                    tmp_hop = get(i - 1)
 
                     if tmp_hop is not None and (tmp_hop.src == self.src):
                         if hop.is_ingr():
@@ -1699,7 +1670,7 @@ class TntTrace:
                             tmp_hop.set_type(TNTHOP_IMP_UT)
 
                     # for j in range(i - 1, self.firsthop - 1, -1):
-                    #     tmp_hop = self.hop(j)
+                    #     tmp_hop = get(j)
                     #     if tmp_hop is None or (tmp_hop.is_intern() or tmp_hop.is_rev()):
                     #         break
                     #     tmp_uturn = tmp_hop.uturn()
@@ -1974,6 +1945,47 @@ def seed_traces(filelist: list[str]) -> Iterator[ScamperTrace]:
                     yield o
 
 
+def print_visible_tunnels() -> None:
+    for key in sorted(visible_tunnels, key=visible_owner.__getitem__):
+        if key not in tunnels:
+            print(visible_tunnels[key])
+
+
+def finish_trace(trace: TntTrace, traces: dict[int, TntTrace]) -> None:
+    """Retire a trace that is fully analysed and has no outstanding tests.
+
+    Without annotated output nothing else reads the trace, so it can be freed
+    right away instead of being held until the end of the run. Annotated
+    output prints tunnels found later in the run, so those traces are kept.
+    """
+    if annotated or trace.waiting != 0 or trace.userid not in traces:
+        return
+    trace.check_uturn()
+    trace.collect_visible_tunnels()
+    del traces[trace.userid]
+
+
+# One bz2 stream for the whole run: reopening the file per trace started a new
+# compressor each time, which was slow and compressed poorly.
+_annotated_out: bz2.BZ2File | None = None
+
+
+def write_annotated(trace: TntTrace) -> None:
+    global _annotated_out
+    if not annotated:
+        return
+    if _annotated_out is None:
+        _annotated_out = bz2.open(outdir / "annotated_traces.txt.bz2", "ab")
+    _annotated_out.write(str(trace).encode("utf-8"))
+
+
+def close_annotated() -> None:
+    global _annotated_out
+    if _annotated_out is not None:
+        _annotated_out.close()
+        _annotated_out = None
+
+
 def _handle_result(
     o: ScamperTrace | ScamperPing,
     traces: dict[int, TntTrace],
@@ -1998,6 +2010,7 @@ def _handle_result(
             process_hops_pings(t, t.real_hops, pings, queue, vp=t.vp, probed=probed)
             if t.can_identify():
                 t.identify(queue, tracetests, pings)
+                finish_trace(t, traces)
         else:
             userids = tracetests.add_trace(o, vp)
             # if len(userids) > 0:
@@ -2009,11 +2022,7 @@ def _handle_result(
                     if trace.waiting == 0:
                         trace.check_uturn()
                         trace.collect_visible_tunnels()
-                        if annotated:
-                            with bz2.open(
-                                outdir / "annotated_traces.txt.bz2", "ab"
-                            ) as outf:
-                                outf.write(str(trace).encode("utf-8"))
+                        write_annotated(trace)
                         # print(str(trace))
                         logger.debug(f"DELETING userid {userid}")
                         del traces[userid]  # free immediately
@@ -2028,6 +2037,7 @@ def _handle_result(
         rttl = pings.get_rttl(o.dst)
         for hop, trace in pings.blocked(o.dst):
             hop.process_ping(rttl, queue, trace, tracetests, pings)
+            finish_trace(trace, traces)
     process_queue(queue, ctrl, instmap)
     return ntraces, npings
 
@@ -2190,10 +2200,11 @@ def main() -> int:
         for trace in replay_traces.values():
             trace.check_uturn()
             trace.collect_visible_tunnels()
+            write_annotated(trace)
+        close_annotated()
         for tunnel in tunnels.values():
             print(tunnel)
-        for tunnel in visible_tunnels.values():
-            print(tunnel)
+        print_visible_tunnels()
         return 0
 
     if len(args.pings) > 0:
@@ -2339,15 +2350,13 @@ def main() -> int:
         trace.collect_visible_tunnels()
         # print(str(trace))
         # del traces[trace.userid]
-    if args.annotated:
-        with bz2.open(outdir / "annotated_traces.txt.bz2", "ab") as o:
-            for trace in traces.values():
-                o.write(str(trace).encode("utf-8"))
+    for trace in traces.values():
+        write_annotated(trace)
+    close_annotated()
 
     for tunnel in tunnels.values():
         print(tunnel)
-    for tunnel in visible_tunnels.values():
-        print(tunnel)
+    print_visible_tunnels()
     logger.info("Done")
 
     return 0
